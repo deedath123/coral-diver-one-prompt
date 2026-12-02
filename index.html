@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>CORAL DIVER — one prompt, one game</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #04222f; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="game" width="540" height="960"></canvas>
+<script>
+'use strict';
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const W = 540, H = 960;
+
+// ---------- helpers ----------
+const rand = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const dist = (ax, ay, bx, by) => Math.hypot(ax - bx, ay - by);
+
+// ---------- state ----------
+const diver = { x: W / 2, y: H / 2, vx: 0, vy: 0, r: 26, tilt: 0, kick: 0 };
+const pearls = [];   // {x, y, r, t, taken}
+const jellies = [];  // {x, y, r, vx, vy, phase, hue}
+const bubbles = [];  // ambient + burst particles {x, y, r, vy, life, max}
+const popups = [];   // floating score texts {x, y, text, life, color}
+const corals = [];   // static reef silhouettes at the bottom
+for (let i = 0; i < 9; i++) {
+  corals.push({ x: rand(0, W), w: rand(36, 90), h: rand(50, 150), hue: rand(0, 1) });
+}
+
+const G = {
+  state: 'title', // title | playing | over
+  score: 0,
+  lives: 3,
+  combo: 1,
+  comboTimer: 0,
+  best: 0,
+  shake: 0,
+  flash: 0,
+  time: 0,
+  pearlTimer: 0,
+  jellyTimer: 1.2,
+  spawnBoost: 0,
+  keys: {},
+  pointer: null,
+};
+window.CORAL = G;
+G.diver = diver; G.pearls = pearls; G.jellies = jellies;
+
+function reset() {
+  G.score = 0; G.lives = 3; G.combo = 1; G.comboTimer = 0;
+  G.shake = 0; G.flash = 0; G.spawnBoost = 0;
+  G.pearlTimer = 0; G.jellyTimer = 1.2;
+  pearls.length = 0; jellies.length = 0; bubbles.length = 0; popups.length = 0;
+  diver.x = W / 2; diver.y = H / 2; diver.vx = 0; diver.vy = 0;
+}
+
+function start() {
+  reset();
+  G.state = 'playing';
+  spawnPearl(); spawnPearl(); spawnPearl();
+}
+G.start = start;
+
+function spawnPearl() {
+  // keep the reef readable: cap pearls on screen, oldest fades out first
+  if (pearls.length >= 14) pearls.shift();
+  pearls.push({ x: rand(50, W - 50), y: rand(120, H - 180), r: 15, t: rand(0, 6.28), taken: false });
+}
+function spawnJelly() {
+  const fromLeft = Math.random() < 0.5;
+  jellies.push({
+    x: fromLeft ? -30 : W + 30,
+    y: rand(110, H - 200),
+    r: rand(24, 34),
+    vx: (fromLeft ? 1 : -1) * rand(35, 65) * (1 + G.spawnBoost),
+    vy: rand(-14, 14),
+    phase: rand(0, 6.28),
+    hue: Math.random() < 0.5 ? '255,120,180' : '190,140,255',
+  });
+}
+function burst(x, y, n, color) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, 6.28), s = rand(20, 90);
+    bubbles.push({ x, y, r: rand(2, 6), vx: Math.cos(a) * s, vy: Math.sin(a) * s - 30, life: rand(0.4, 0.9), max: 0.9, color });
+  }
+}
+function popup(x, y, text, color) {
+  popups.push({ x, y, text, life: 1, color: color || '#fff7cc' });
+}
+
+// ---------- input ----------
+addEventListener('keydown', (e) => {
+  G.keys[e.key.toLowerCase()] = true;
+  if (e.key === 'Enter' && G.state === 'title') start();
+  if ((e.key === 'r' || e.key === 'R') && G.state === 'over') start();
+  if (e.key === 'Enter' && G.state === 'over') start();
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) e.preventDefault();
+});
+addEventListener('keyup', (e) => { G.keys[e.key.toLowerCase()] = false; });
+
+function canvasPos(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * (W / r.width), y: (e.clientY - r.top) * (H / r.height) };
+}
+cv.addEventListener('pointerdown', (e) => {
+  const p = canvasPos(e);
+  G.pointer = p;
+  if (G.state === 'title') start();
+  else if (G.state === 'over') start();
+});
+addEventListener('pointermove', (e) => { if (G.pointer) G.pointer = canvasPos(e); });
+addEventListener('pointerup', () => { G.pointer = null; });
+
+// ---------- update ----------
+function update(dt) {
+  G.time += dt;
+  if (G.shake > 0) G.shake = Math.max(0, G.shake - dt * 26);
+  if (G.flash > 0) G.flash = Math.max(0, G.flash - dt * 2.2);
+  if (G.comboTimer > 0) {
+    G.comboTimer -= dt;
+    if (G.comboTimer <= 0) G.combo = 1;
+  }
+
+  // ambient bubbles rising
+  if (Math.random() < dt * 6) {
+    bubbles.push({ x: rand(0, W), y: H + 8, r: rand(2, 7), vx: rand(-8, 8), vy: rand(-55, -25), life: rand(2, 4), max: 4, color: 'bubble' });
+  }
+  for (let i = bubbles.length - 1; i >= 0; i--) {
+    const b = bubbles[i];
+    b.x += (b.vx || 0) * dt; b.y += b.vy * dt; b.life -= dt;
+    if (b.life <= 0 || b.y < -12) bubbles.splice(i, 1);
+  }
+  for (let i = popups.length - 1; i >= 0; i--) {
+    const p = popups[i];
+    p.y -= 42 * dt; p.life -= dt * 1.1;
+    if (p.life <= 0) popups.splice(i, 1);
+  }
+
+  if (G.state !== 'playing') return;
+
+  // --- diver steering ---
+  let ax = 0, ay = 0;
+  if (G.keys['arrowleft'] || G.keys['a']) ax -= 1;
+  if (G.keys['arrowright'] || G.keys['d']) ax += 1;
+  if (G.keys['arrowup'] || G.keys['w']) ay -= 1;
+  if (G.keys['arrowdown'] || G.keys['s']) ay += 1;
+  if (G.pointer) {
+    const dx = G.pointer.x - diver.x, dy = G.pointer.y - diver.y;
+    const d = Math.hypot(dx, dy);
+    if (d > 12) { ax = dx / d; ay = dy / d; }
+  }
+  const al = Math.hypot(ax, ay) || 1;
+  const ACC = 900;
+  diver.vx += (ax / al) * ACC * dt;
+  diver.vy += (ay / al) * ACC * dt;
+  diver.vx *= Math.pow(0.12, dt); // water drag
+  diver.vy *= Math.pow(0.12, dt);
+  const sp = Math.hypot(diver.vx, diver.vy);
+  const MAX = 300;
+  if (sp > MAX) { diver.vx *= MAX / sp; diver.vy *= MAX / sp; }
+  diver.x = clamp(diver.x + diver.vx * dt, 30, W - 30);
+  diver.y = clamp(diver.y + diver.vy * dt, 90, H - 90);
+  diver.tilt = clamp(diver.vx / 300, -0.45, 0.45);
+  diver.kick += dt * (4 + sp / 40);
+  // diver's own bubbles
+  if (Math.random() < dt * 8) {
+    bubbles.push({ x: diver.x - 14, y: diver.y - 10, r: rand(2, 5), vx: rand(-6, 6), vy: rand(-70, -40), life: rand(1, 2), max: 2, color: 'bubble' });
+  }
+
+  // --- spawns, difficulty ramps with score ---
+  G.spawnBoost = Math.min(1.6, G.score / 60);
+  G.pearlTimer -= dt;
+  if (G.pearlTimer <= 0) { spawnPearl(); G.pearlTimer = rand(0.7, 1.2); }
+  G.jellyTimer -= dt;
+  if (G.jellyTimer <= 0) {
+    spawnJelly();
+    G.jellyTimer = Math.max(0.55, rand(1.5, 2.4) - G.spawnBoost * 0.7);
+  }
+
+  // --- pearls ---
+  for (let i = pearls.length - 1; i >= 0; i--) {
+    const p = pearls[i];
+    p.t += dt * 3;
+    if (dist(diver.x, diver.y, p.x, p.y) < diver.r + p.r + 4) {
+      const pts = 10 * G.combo;
+      G.score += pts;
+      popup(p.x, p.y - 18, '+' + pts + (G.combo > 1 ? '  x' + G.combo : ''), '#fff7cc');
+      burst(p.x, p.y, 14, 'pearl');
+      pearls.splice(i, 1);
+      G.combo = Math.min(5, G.combo + 1);
+      G.comboTimer = 4;
+    }
+  }
+
+  // --- jellyfish ---
+  for (let i = jellies.length - 1; i >= 0; i--) {
+    const j = jellies[i];
+    j.phase += dt * 3;
+    j.x += j.vx * dt;
+    j.y += j.vy * dt + Math.sin(j.phase) * 22 * dt;
+    if (j.x < -60 || j.x > W + 60) { jellies.splice(i, 1); continue; }
+    if (dist(diver.x, diver.y, j.x, j.y) < diver.r + j.r - 6) {
+      jellies.splice(i, 1);
+      G.lives -= 1;
+      G.combo = 1; G.comboTimer = 0;
+      G.shake = 14; G.flash = 1;
+      burst(diver.x, diver.y, 22, 'hit');
+      popup(diver.x, diver.y - 40, 'OUCH!', '#ff6b6b');
+      diver.x = W / 2; diver.y = H / 2; diver.vx = 0; diver.vy = 0;
+      if (G.lives <= 0) {
+        G.state = 'over';
+        G.best = Math.max(G.best, G.score);
+      }
+    }
+  }
+}
+
+// ---------- draw ----------
+function drawDiver() {
+  ctx.save();
+  ctx.translate(diver.x, diver.y);
+  ctx.rotate(diver.tilt);
+  // flippers
+  const kick = Math.sin(diver.kick) * 8;
+  ctx.fillStyle = '#ffb703';
+  ctx.beginPath(); ctx.ellipse(-26, -8 + kick, 14, 6, -0.5, 0, 6.29); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(-26, 8 - kick, 14, 6, 0.5, 0, 6.29); ctx.fill();
+  // tank
+  ctx.fillStyle = '#94a3b8';
+  ctx.beginPath(); ctx.roundRect(-22, -16, 26, 12, 6); ctx.fill();
+  ctx.fillStyle = '#64748b';
+  ctx.beginPath(); ctx.roundRect(-22, 4, 26, 12, 6); ctx.fill();
+  // body (wetsuit)
+  ctx.fillStyle = '#0e7490';
+  ctx.beginPath(); ctx.ellipse(0, 0, 24, 17, 0, 0, 6.29); ctx.fill();
+  ctx.fillStyle = '#2dd4bf';
+  ctx.beginPath(); ctx.ellipse(2, 0, 18, 11, 0, 0, 6.29); ctx.fill();
+  // head + mask
+  ctx.fillStyle = '#f2c89b';
+  ctx.beginPath(); ctx.arc(20, -2, 12, 0, 6.29); ctx.fill();
+  ctx.fillStyle = '#164e63';
+  ctx.beginPath(); ctx.roundRect(14, -10, 16, 14, 6); ctx.fill();
+  ctx.fillStyle = '#a5f3fc';
+  ctx.beginPath(); ctx.roundRect(17, -7, 10, 8, 3); ctx.fill();
+  // snorkel
+  ctx.strokeStyle = '#f97316'; ctx.lineWidth = 4; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(24, -12); ctx.lineTo(30, -20); ctx.stroke();
+  ctx.restore();
+}
+
+function drawJelly(j) {
+  ctx.save();
+  ctx.translate(j.x, j.y);
+  const pulse = 1 + Math.sin(j.phase) * 0.12;
+  // tentacles
+  ctx.strokeStyle = `rgba(${j.hue},0.75)`;
+  ctx.lineWidth = 3; ctx.lineCap = 'round';
+  for (let k = -2; k <= 2; k++) {
+    ctx.beginPath();
+    ctx.moveTo(k * 8, j.r * 0.5);
+    ctx.quadraticCurveTo(k * 10 + Math.sin(j.phase + k) * 8, j.r + 18, k * 8 + Math.sin(j.phase * 1.3 + k * 2) * 12, j.r + 42);
+    ctx.stroke();
+  }
+  // dome
+  const grad = ctx.createRadialGradient(0, -6, 2, 0, 0, j.r * pulse);
+  grad.addColorStop(0, `rgba(${j.hue},0.95)`);
+  grad.addColorStop(1, `rgba(${j.hue},0.45)`);
+  ctx.fillStyle = grad;
+  ctx.beginPath(); ctx.arc(0, 0, j.r * pulse, Math.PI, 0); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = `rgba(255,255,255,0.85)`;
+  ctx.beginPath(); ctx.arc(-j.r * 0.35, -j.r * 0.35, 3, 0, 6.29); ctx.fill();
+  ctx.restore();
+}
+
+function drawPearl(p) {
+  const glow = 0.75 + Math.sin(p.t) * 0.25;
+  const grad = ctx.createRadialGradient(p.x, p.y, 1, p.x, p.y, p.r * 2.2);
+  grad.addColorStop(0, `rgba(255,247,204,${0.9 * glow})`);
+  grad.addColorStop(0.5, 'rgba(255,214,120,0.35)');
+  grad.addColorStop(1, 'rgba(255,214,120,0)');
+  ctx.fillStyle = grad;
+  ctx.beginPath(); ctx.arc(p.x, p.y, p.r * 2.2, 0, 6.29); ctx.fill();
+  ctx.fillStyle = '#fff7cc';
+  ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 6.29); ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath(); ctx.arc(p.x - 4, p.y - 5, 4, 0, 6.29); ctx.fill();
+}
+
+function draw() {
+  ctx.save();
+  if (G.shake > 0) ctx.translate(rand(-G.shake, G.shake) * 0.5, rand(-G.shake, G.shake) * 0.5);
+
+  // water
+  const wg = ctx.createLinearGradient(0, 0, 0, H);
+  wg.addColorStop(0, '#0a5a7d');
+  wg.addColorStop(0.55, '#07405e');
+  wg.addColorStop(1, '#04222f');
+  ctx.fillStyle = wg;
+  ctx.fillRect(-20, -20, W + 40, H + 40);
+
+  // god rays
+  ctx.save();
+  ctx.globalAlpha = 0.07;
+  ctx.fillStyle = '#bfefff';
+  for (let i = 0; i < 4; i++) {
+    const x = 60 + i * 140 + Math.sin(G.time * 0.2 + i) * 20;
+    ctx.beginPath();
+    ctx.moveTo(x, -10); ctx.lineTo(x + 70, -10); ctx.lineTo(x + 150, H); ctx.lineTo(x + 40, H);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+
+  // reef floor + corals
+  ctx.fillStyle = '#0b3b4d';
+  ctx.beginPath(); ctx.moveTo(0, H - 60);
+  for (let x = 0; x <= W; x += 60) ctx.lineTo(x, H - 60 - Math.sin(x * 0.02 + 1) * 14);
+  ctx.lineTo(W, H); ctx.lineTo(0, H); ctx.closePath(); ctx.fill();
+  for (const c of corals) {
+    ctx.fillStyle = c.hue > 0.5 ? '#ff7a59' : '#fb7185';
+    ctx.globalAlpha = 0.85;
+    ctx.beginPath();
+    ctx.moveTo(c.x - c.w / 2, H - 40);
+    ctx.quadraticCurveTo(c.x - c.w / 4, H - 40 - c.h, c.x, H - 40 - c.h * 0.7);
+    ctx.quadraticCurveTo(c.x + c.w / 4, H - 40 - c.h, c.x + c.w / 2, H - 40);
+    ctx.closePath(); ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  // bubbles behind gameplay
+  for (const b of bubbles) {
+    if (b.color === 'pearl') {
+      ctx.fillStyle = `rgba(255,247,204,${clamp(b.life / b.max, 0, 1)})`;
+      ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, 6.29); ctx.fill();
+    } else if (b.color === 'hit') {
+      ctx.fillStyle = `rgba(255,107,107,${clamp(b.life / b.max, 0, 1)})`;
+      ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, 6.29); ctx.fill();
+    } else {
+      ctx.strokeStyle = 'rgba(191,239,255,0.55)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, 6.29); ctx.stroke();
+    }
+  }
+
+  for (const p of pearls) drawPearl(p);
+  for (const j of jellies) drawJelly(j);
+  if (G.state !== 'title') drawDiver();
+
+  // popups
+  ctx.textAlign = 'center';
+  for (const p of popups) {
+    ctx.globalAlpha = clamp(p.life, 0, 1);
+    ctx.font = 'bold 26px system-ui, sans-serif';
+    ctx.fillStyle = p.color;
+    ctx.fillText(p.text, p.x, p.y);
+  }
+  ctx.globalAlpha = 1;
+
+  // HUD
+  if (G.state !== 'title') {
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 56px system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(4,34,47,0.55)';
+    ctx.fillText(String(G.score), W / 2 + 3, 71);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(String(G.score), W / 2, 68);
+    // lives
+    for (let i = 0; i < 3; i++) {
+      ctx.fillStyle = i < G.lives ? '#fb7185' : 'rgba(255,255,255,0.25)';
+      const lx = 34 + i * 34, ly = 52;
+      ctx.beginPath();
+      ctx.moveTo(lx, ly + 8);
+      ctx.bezierCurveTo(lx - 12, ly - 4, lx - 6, ly - 14, lx, ly - 6);
+      ctx.bezierCurveTo(lx + 6, ly - 14, lx + 12, ly - 4, lx, ly + 8);
+      ctx.fill();
+    }
+    if (G.combo > 1) {
+      ctx.font = 'bold 24px system-ui, sans-serif';
+      ctx.fillStyle = '#ffd678';
+      ctx.fillText('COMBO x' + G.combo, W / 2, 108);
+    }
+  }
+
+  // title screen
+  if (G.state === 'title') {
+    ctx.fillStyle = 'rgba(4,34,47,0.55)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 64px system-ui, sans-serif';
+    ctx.fillStyle = '#2dd4bf';
+    ctx.fillText('CORAL', W / 2, 330);
+    ctx.fillStyle = '#ffd678';
+    ctx.fillText('DIVER', W / 2, 400);
+    ctx.font = '20px system-ui, sans-serif';
+    ctx.fillStyle = '#d9f6ff';
+    ctx.fillText('Collect pearls. Dodge jellyfish.', W / 2, 452);
+    ctx.fillText('3 lives — combos multiply your score.', W / 2, 484);
+    ctx.font = 'bold 22px system-ui, sans-serif';
+    ctx.fillStyle = '#ffffff';
+    const blink = 0.6 + Math.sin(G.time * 4) * 0.4;
+    ctx.globalAlpha = blink;
+    ctx.fillText('Press ENTER or tap to dive in', W / 2, 560);
+    ctx.globalAlpha = 1;
+    ctx.font = '18px system-ui, sans-serif';
+    ctx.fillStyle = '#9fd8e8';
+    ctx.fillText('Arrows / WASD or drag to swim', W / 2, 610);
+    ctx.fillText('Built from ONE prompt by my AI agent', W / 2, 650);
+  }
+
+  // game over screen
+  if (G.state === 'over') {
+    ctx.fillStyle = 'rgba(4,34,47,0.6)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 54px system-ui, sans-serif';
+    ctx.fillStyle = '#fb7185';
+    ctx.fillText('GAME OVER', W / 2, 380);
+    ctx.font = 'bold 40px system-ui, sans-serif';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText('Score: ' + G.score, W / 2, 450);
+    ctx.font = '22px system-ui, sans-serif';
+    ctx.fillStyle = '#d9f6ff';
+    ctx.fillText('Best: ' + G.best, W / 2, 492);
+    const blink = 0.6 + Math.sin(G.time * 4) * 0.4;
+    ctx.globalAlpha = blink;
+    ctx.font = 'bold 22px system-ui, sans-serif';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText('Press R or tap to dive again', W / 2, 560);
+    ctx.globalAlpha = 1;
+  }
+
+  // hit flash
+  if (G.flash > 0) {
+    ctx.fillStyle = `rgba(255,60,60,${G.flash * 0.25})`;
+    ctx.fillRect(-20, -20, W + 40, H + 40);
+  }
+  ctx.restore();
+}
+
+// ---------- loop ----------
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
